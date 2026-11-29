@@ -154,3 +154,112 @@ def test_user_function_calling_its_own_transaction_gets_int001(db):
     tx.execute('(transact [[:carol :person/name "Carol"]])')
     tx.commit()
     assert names(db.execute(NAMES)) == ["Alice", "Bob", "Carol"]
+
+
+INCOMING_TARGET = "82958a33-8334-5ef8-ae38-de39ce3fab69"
+INCOMING_SOURCE = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+INCOMING_SETUP = f'''(transact [[#uuid "{INCOMING_SOURCE}" :edge #uuid "{INCOMING_TARGET}"]
+    [#uuid "{INCOMING_SOURCE}" :other #uuid "{INCOMING_TARGET}"]
+    [:alias :edge :target] [:text :edge "{INCOMING_TARGET}"]
+    [:set :edge #{{#uuid "{INCOMING_TARGET}"}}]])'''
+
+
+def incoming_links(tx):
+    result = tx.incoming_refs(INCOMING_TARGET.upper(), 2, 100)
+    assert isinstance(result, minigraf.IncomingRefs.COMPLETE)
+    assert 2 <= result.records_examined <= 100
+    assert all(isinstance(link, minigraf.IncomingRef) for link in result.links)
+    return {(link.source, link.attribute) for link in result.links}
+
+
+def test_incoming_refs_outcomes_and_retry(db):
+    for name in ("IncomingRef", "IncomingRefBudget", "IncomingRefs"):
+        assert name in minigraf.__all__
+    tx = db.begin_write()
+    empty = tx.incoming_refs(INCOMING_TARGET, 0, 0)
+    assert isinstance(empty, minigraf.IncomingRefs.COMPLETE)
+    assert empty.links == [] and empty.records_examined == 0
+    tx.execute(INCOMING_SETUP)
+    for links, records, budget in (
+        (1, 100, minigraf.IncomingRefBudget.LINKS),
+        (2, 1, minigraf.IncomingRefBudget.RECORDS),
+        (0, 0, minigraf.IncomingRefBudget.RECORDS),
+    ):
+        result = tx.incoming_refs(INCOMING_TARGET, links, records)
+        assert isinstance(result, minigraf.IncomingRefs.EXHAUSTED)
+        assert result.budget == budget and result.records_examined <= records
+        assert not hasattr(result, "links")
+        assert tx.is_open()
+    assert incoming_links(tx) == {(INCOMING_SOURCE, ":edge"), (INCOMING_SOURCE, ":other")}
+    tx.rollback()
+    with db.begin_write() as tx:
+        assert tx.incoming_refs(INCOMING_TARGET, 0, 0).links == []
+
+
+def test_incoming_refs_commit_reopen_and_rollback(tmp_path):
+    path = str(tmp_path / "incoming.graph")
+    db = minigraf.open(path)
+    with db.begin_write() as tx:
+        tx.execute(INCOMING_SETUP)
+        assert len(incoming_links(tx)) == 2
+        tx.commit()
+    with pytest.raises(MiniGrafError, match=r"\[API-018\]"):
+        tx.incoming_refs(INCOMING_TARGET, 2, 100)
+    del tx, db
+    db = minigraf.open(path)
+    with db.begin_write() as tx:
+        assert len(incoming_links(tx)) == 2
+        tx.execute(f'(retract [[#uuid "{INCOMING_SOURCE}" :edge #uuid "{INCOMING_TARGET}"]])')
+        assert incoming_links(tx) == {(INCOMING_SOURCE, ":other")}
+    with db.begin_write() as tx:
+        assert len(incoming_links(tx)) == 2
+
+
+def invalid_incoming_calls(tx, target=INCOMING_TARGET):
+    yield lambda: tx.incoming_refs("invalid", 2, 100)
+    for n in (-1, 2**63, -(2**63) - 1):
+        for links, records in ((n, 100), (2, n)):
+            yield lambda links=links, records=records: tx.incoming_refs(target, links, records)
+            yield lambda links=links, records=records: tx.incoming_refs(
+                target=target, max_links=links, max_records=records
+            )
+
+
+def test_incoming_refs_invalid_budgets_preserve_precedence(db):
+    with db.begin_write() as tx:
+        for call in invalid_incoming_calls(tx):
+            with pytest.raises(MiniGrafError, match=r"\[API-017\]"):
+                call()
+        tx.execute(INCOMING_SETUP)
+        assert len(incoming_links(tx)) == 2
+        tx.commit()
+    for call in invalid_incoming_calls(tx, "invalid"):
+        with pytest.raises(MiniGrafError, match=r"\[API-018\]"):
+            call()
+
+
+def test_incoming_refs_callback_reentry_before_validation(db):
+    seen = []
+
+    class CallsItsTx(Predicate):
+        def __init__(self, tx):
+            self.tx = tx
+
+        def test(self, value):
+            calls = [lambda: self.tx.incoming_refs(INCOMING_TARGET, 2, 100)]
+            calls.extend(invalid_incoming_calls(self.tx, "invalid"))
+            for call in calls:
+                try:
+                    call()
+                    seen.append("no error")
+                except MiniGrafError as error:
+                    seen.append(code(error))
+            return True
+
+    with db.begin_write() as tx:
+        db.register_predicate("incoming?", CallsItsTx(tx))
+        assert names(tx.execute("(query [:find ?n :where [?e :person/name ?n] [(incoming? ?n)]])")) == ["Alice", "Bob"]
+        assert seen == ["INT-001"] * 28
+        tx.execute(INCOMING_SETUP)
+        assert len(incoming_links(tx)) == 2
+        tx.commit()

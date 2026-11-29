@@ -5,6 +5,9 @@ from .minigraf_ffi import (
     FactFilter,
     FactOrder,
     FactRecord,
+    IncomingRef,
+    IncomingRefBudget,
+    IncomingRefs,
     MiniGrafAccumulator,
     MiniGrafAggregate,
     MiniGrafCursor,
@@ -207,6 +210,7 @@ MiniGrafPreparedQuery.query = _query
 # ─── Write transactions (minigraf#824) ───────────────────────────────────────
 
 _begin_write_with = MiniGrafDb.begin_write_with
+_incoming_refs = MiniGrafWriteTransaction.incoming_refs
 
 
 def _begin_write(self, *, synchronous=None, chunk_facts=None):
@@ -228,6 +232,23 @@ def _begin_write(self, *, synchronous=None, chunk_facts=None):
     )
 
 
+def _incoming_budget(value):
+    # Let Rust reject out-of-i64 integers after its reentry and finished checks.
+    if isinstance(value, int) and not _I64_MIN <= value <= _I64_MAX:
+        return -1
+    return value
+
+
+def _tx_incoming_refs(self, target, max_links, max_records):
+    """Discover scalar references with two exact budgets; require COMPLETE before
+    deleting. EXHAUSTED has no partial links and leaves earlier writes staged.
+    Invalid budgets are API-017, after reentry (INT-001) and finished (API-018).
+    """
+    return _incoming_refs(
+        self, target, _incoming_budget(max_links), _incoming_budget(max_records)
+    )
+
+
 def _tx_exit(self, *exc):
     """Roll back unless committed; never commits on its own."""
     self.rollback()
@@ -235,6 +256,7 @@ def _tx_exit(self, *exc):
 
 
 MiniGrafDb.begin_write = _begin_write
+MiniGrafWriteTransaction.incoming_refs = _tx_incoming_refs
 
 
 def _close_on_exit(self, *exc):
@@ -297,6 +319,9 @@ __all__ = [
     "FactLog",
     "FactOrder",
     "FactRecord",
+    "IncomingRef",
+    "IncomingRefBudget",
+    "IncomingRefs",
     "LogWriter",
     "MiniGrafAccumulator",
     "MiniGrafAggregate",
