@@ -1,0 +1,559 @@
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+import python_release as pipeline
+import release
+import storage
+
+
+class PythonArtifacts(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def wheel(self, name='minigraf-3.0.0a0-py3-none-linux_x86_64.whl', metadata='3.0.0a0'):
+        path = self.root / name
+        with zipfile.ZipFile(path, 'w') as archive:
+            archive.writestr('minigraf/minigraf_ffi/minigraf_ffi.py', '')
+            archive.writestr('minigraf/minigraf_ffi/libminigraf_ffi.so', '')
+            archive.writestr('minigraf-3.0.0a0.dist-info/METADATA', f'Name: minigraf\nVersion: {metadata}\n')
+        return path
+
+    def test_pep440_filename_and_metadata_are_both_required(self):
+        path = self.wheel()
+        pipeline.check_wheel(path, '3.0.0a0', 'v3.0.0-alpha')
+        for filename, metadata in [('minigraf-3.0.0-alpha-py3-none-linux.whl', '3.0.0a0'),
+                                   ('minigraf-3.0.0a0-py3-none-linux.whl', '3.0.0-alpha')]:
+            path = self.wheel(filename, metadata)
+            with self.assertRaisesRegex(release.ReleaseError, 'v3.0.0-alpha.*3.0.0a0'):
+                pipeline.check_wheel(path, '3.0.0a0', 'v3.0.0-alpha')
+
+    def test_readme_prerelease_stamp_then_stable_restores_normal_install(self):
+        (self.root / 'pyproject.toml').write_text('[project]\nname = "minigraf"\nversion = "1.1.1"\n')
+        (self.root / 'README.md').write_text('Install:\n```bash\npip install minigraf\n```\n')
+        pipeline.stamp_python(self.root, release.version('v3.0.0-alpha'))
+        self.assertEqual((self.root / 'README.md').read_text(), 'Install:\n```bash\npip install minigraf==3.0.0a0\n```\n')
+        self.assertIn('version = "3.0.0a0"', (self.root / 'pyproject.toml').read_text())
+        pipeline.stamp_python(self.root, release.version('v3.0.0'))
+        self.assertEqual((self.root / 'README.md').read_text(), 'Install:\n```bash\npip install minigraf\n```\n')
+
+    def test_seal_requires_exact_consumer_legs_and_records_tested_bytes(self):
+        dist = self.root / 'dist'
+        dist.mkdir()
+        receipts = self.root / 'receipts'
+        receipts.mkdir()
+        plan = dict(release.version('v3.0.0-alpha'), workflow_sha='a' * 40,
+                    source_sha='b' * 40, prepared_sha='c' * 40, rehearsal=False,
+                    dependency={'kind': 'registry', 'features': ['default']})
+        for leg in pipeline.SETTINGS['platforms']:
+            (dist / f'{leg}.whl').write_bytes(leg.encode())
+            storage.write_json(receipts / f'consumer-{leg}.json',
+                               {'leg': leg, 'result': 'success', 'mode': 'local', 'version': '3.0.0a0',
+                                'prepared_sha': 'c' * 40})
+            storage.write_json(dist / f'provenance-{leg}.json',
+                               {'prepared_sha': 'c' * 40, 'dependency': plan['dependency']})
+        for path in receipts.glob('*.json'):
+            receipt = json.loads(path.read_text())
+            receipt['artifacts'] = storage.digests(dist, '*.whl')
+            storage.write_json(path, receipt)
+        result = pipeline.seal(plan, dist, receipts)
+        self.assertEqual(result['artifacts'], storage.digests(dist, '*.whl'))
+        self.assertEqual(result['consumers'], {leg: 'success' for leg in pipeline.SETTINGS['platforms']})
+        receipt = receipts / 'consumer-windows-latest.json'
+        wrong = json.loads(receipt.read_text())
+        wrong['artifacts'] = {'different.whl': 'f' * 64}
+        storage.write_json(receipt, wrong)
+        with self.assertRaisesRegex(release.ReleaseError, 'windows-latest'):
+            pipeline.seal(plan, dist, receipts)
+        (receipts / 'consumer-windows-latest.json').unlink()
+        with self.assertRaisesRegex(release.ReleaseError, 'windows-latest'):
+            pipeline.seal(plan, dist, receipts)
+
+
+class Planning(unittest.TestCase):
+    def setUp(self):
+        self.env = dict(GITHUB_EVENT_NAME='workflow_dispatch', GITHUB_REPOSITORY='owner/repo',
+                        GITHUB_WORKFLOW_REF='owner/repo/.github/workflows/release.yml@refs/heads/feature',
+                        GITHUB_WORKFLOW_SHA='a' * 40, GITHUB_RUN_ID='123', GITHUB_RUN_ATTEMPT='1')
+
+    def test_invalid_version_fails_before_any_network_access(self):
+        with patch('urllib.request.urlopen', side_effect=AssertionError('network called')):
+            with self.assertRaisesRegex(release.ReleaseError, 'v4.0.0'):
+                pipeline.plan_release({'inputs': {'version': 'v4.0.0'}}, self.env)
+
+    def test_feature_branch_rehearsal_routes_alias_and_reports_existing_tag(self):
+        responses = [dict(default_branch='main'), {'object': {'sha': 'c' * 40, 'type': 'commit'}},
+                     {'object': {'sha': 'b' * 40}}]
+        def response(request, **kwargs):
+            return io.BytesIO(json.dumps(responses.pop(0)).encode())
+        event = {'inputs': {'version': 'v3.0.0-alpha', 'rehearsal': 'true', 'source_alias': 'v3', 'candidate': 'd' * 40}}
+        with patch('urllib.request.urlopen', side_effect=response):
+            result = pipeline.plan_release(event, self.env)
+        self.assertEqual((result['source_branch'], result['write_target'], result['production_decision'], result['resume']),
+                         ('v3', 'v3', 'resume', False))
+        self.assertEqual(result['source_sha'], 'b' * 40)
+
+    def test_repository_dispatch_cannot_enable_rehearsal(self):
+        event = {'client_payload': {'version': 'v3.0.0-alpha', 'rehearsal': True}}
+        env = dict(self.env, GITHUB_EVENT_NAME='repository_dispatch')
+        with patch('urllib.request.urlopen', return_value=io.BytesIO(b'{"default_branch":"main"}')):
+            with self.assertRaisesRegex(release.ReleaseError, 'default workflow'):
+                pipeline.plan_release(event, env)
+
+    def test_recovery_conflict_retains_reporting_outputs(self):
+        for tag_type in ['commit', 'tag']:
+            with self.subTest(tag_type=tag_type), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / 'output'
+                output.touch()
+                env = dict(self.env, GITHUB_OUTPUT=str(output),
+                           GITHUB_WORKFLOW_REF='owner/repo/.github/workflows/release.yml@refs/heads/main')
+                responses = {
+                    '/repos/owner/repo': {'default_branch': 'main'},
+                    '/repos/owner/repo/git/ref/heads/main': {'object': {'sha': 'b' * 40}},
+                    '/repos/owner/repo/git/ref/tags/v3.0.0-alpha': {'object': {'sha': 'c' * 40, 'type': tag_type}},
+                    '/repos/owner/repo/git/tags/' + 'c' * 40: {'message': 'invalid pointer', 'object': {'type': 'commit'}},
+                }
+                def response(request, **kwargs):
+                    from urllib.parse import urlparse
+                    return io.BytesIO(json.dumps(responses[urlparse(request.full_url).path]).encode())
+                with patch.dict(os.environ, env), patch('urllib.request.urlopen', side_effect=response):
+                    with self.assertRaisesRegex(release.ReleaseError, 'recovery-conflict'):
+                        pipeline.plan_release({'inputs': {'version': 'v3.0.0-alpha'}}, env)
+                self.assertEqual(dict(line.split('=', 1) for line in output.read_text().splitlines()),
+                                 {'tag': 'v3.0.0-alpha', 'pep440': '3.0.0a0', 'rehearsal': 'false', 'resume': 'true'})
+
+
+class FailureReporting(unittest.TestCase):
+    def test_report_condition_only_covers_possible_publication(self):
+        workflow = Path(__file__).with_name('workflows').joinpath('release.yml').read_text()
+        report = workflow.split('\n  report:\n', 1)[1]
+        condition = report.split('    if:', 1)[1].split('    runs-on:', 1)[0].strip()
+        condition = condition.removeprefix('>').strip().replace('&&', ' and ').replace('||', ' or ')
+        condition = re.sub(r'needs\.([\w-]+)\.(outputs\.[\w-]+|result)',
+                           lambda m: 'values[' + repr(m[0]) + ']', condition)
+        jobs = ['prepare', 'test', 'seal', 'tag', 'publish', 'verify-published']
+        for rehearsal in ['true', 'false', '']:
+            for resume in ['true', 'false', '']:
+                for failed in [None, *jobs]:
+                    with self.subTest(rehearsal=rehearsal, resume=resume, failed=failed):
+                        values = {f'needs.{job}.result': 'failure' if job == failed else 'skipped' for job in jobs}
+                        if failed != 'prepare':
+                            values['needs.prepare.result'] = 'success'
+                        values.update({'needs.prepare.outputs.rehearsal': rehearsal,
+                                       'needs.prepare.outputs.resume': resume})
+                        actual = eval(' '.join(condition.split()), {'__builtins__': {}},
+                                      {'values': values, 'failure': lambda: failed is not None})
+                        expected = (failed is not None and rehearsal == 'false'
+                                    and (resume == 'true' or failed in ['publish', 'verify-published']))
+                        self.assertEqual(actual, expected)
+
+
+class LockedBuild(unittest.TestCase):
+    def test_all_cargo_and_maturin_entrypoints_are_locked_on_old_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'Cargo.lock').write_text('lock')
+            calls = []
+            def run(args, **kwargs):
+                calls.append(args)
+                return subprocess.CompletedProcess(args, 0, '')
+            with patch('subprocess.run', side_effect=run):
+                pipeline.build(root, 'test', [])
+            self.assertEqual(calls, [['cargo', 'test', '--locked'],
+                                     ['cargo', 'build', '--locked', '--bin', 'uniffi-bindgen'],
+                                     ['maturin', 'develop', '--locked'],
+                                     ['python', '-m', 'pytest', 'tests/', '-v']])
+            calls.clear()
+            with patch('subprocess.run', side_effect=run):
+                pipeline.build(root, 'wheel', ['--release', '--out', 'dist'])
+            self.assertEqual(calls, [['cargo', 'build', '--locked', '--bin', 'uniffi-bindgen'],
+                                     ['maturin', 'build', '--locked', '--release', '--out', 'dist']])
+
+    def test_indirect_lockfile_mutation_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'Cargo.lock').write_text('lock')
+            def run(args, **kwargs):
+                (root / 'Cargo.lock').write_text('changed')
+                return subprocess.CompletedProcess(args, 0, '')
+            with patch('subprocess.run', side_effect=run):
+                with self.assertRaisesRegex(release.ReleaseError, 'Cargo.lock'):
+                    pipeline.build(root, 'wheel', [])
+
+
+class EvidenceRecovery(unittest.TestCase):
+    def fixture(self):
+        from test_release import Recovery
+        fixture = Recovery()
+        fixture.setUp()
+        identity = dict(fixture.identity, artifacts={'one.whl': hashlib.sha256(b'wheel').hexdigest()})
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, 'w') as out:
+            out.writestr('release.json', json.dumps(identity))
+            out.writestr('dist/one.whl', b'wheel')
+        digest = hashlib.sha256(archive.getvalue()).hexdigest()
+        pointer = {'identity': identity, 'artifact_id': 99, 'artifact_digest': digest, 'prepared_sha': 'c' * 40}
+        artifact = dict(fixture.artifact, digest='sha256:' + digest)
+        responses = {
+            '/repos/owner/repo/actions/workflows/release.yml': {'id': 5},
+            '/repos/owner/repo/actions/runs/123': fixture.run,
+            '/repos/owner/repo/actions/artifacts/99': artifact,
+            '/repos/owner/repo/actions/runs/123/attempts/1/jobs?per_page=100&page=1': {'jobs': fixture.jobs},
+            '/repos/owner/repo/actions/artifacts/99/zip': archive.getvalue(),
+        }
+        return pointer, responses
+
+    def test_restore_authenticates_then_checks_original_bytes(self):
+        pointer, responses = self.fixture()
+        def response(request, **kwargs):
+            value = responses[request.full_url.removeprefix('https://api.github.com')]
+            return io.BytesIO(value if isinstance(value, bytes) else json.dumps(value).encode())
+        with tempfile.TemporaryDirectory() as tmp, patch('urllib.request.urlopen', side_effect=response):
+            root = Path(tmp)
+            result = pipeline.restore(pointer, 'owner/repo', 'main', root)
+            self.assertEqual(result, pointer['identity'])
+            self.assertEqual((root / 'dist/one.whl').read_bytes(), b'wheel')
+
+    def test_forged_run_never_downloads_or_restores_archive(self):
+        pointer, responses = self.fixture()
+        responses['/repos/owner/repo/actions/runs/123']['event'] = 'pull_request'
+        del responses['/repos/owner/repo/actions/artifacts/99/zip']
+        def response(request, **kwargs):
+            return io.BytesIO(json.dumps(responses[request.full_url.removeprefix('https://api.github.com')]).encode())
+        with tempfile.TemporaryDirectory() as tmp, patch('urllib.request.urlopen', side_effect=response):
+            with self.assertRaisesRegex(release.ReleaseError, 'recovery-conflict'):
+                pipeline.restore(pointer, 'owner/repo', 'main', Path(tmp))
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_expired_unavailable_and_changed_originals_fail_closed(self):
+        for change in ['expired', 'missing', 'changed']:
+            pointer, responses = self.fixture()
+            if change == 'expired':
+                responses['/repos/owner/repo/actions/artifacts/99']['expired'] = True
+            elif change == 'changed':
+                responses['/repos/owner/repo/actions/artifacts/99/zip'] = b'changed'
+            def response(request, **kwargs):
+                path = request.full_url.removeprefix('https://api.github.com')
+                if change == 'missing' and path.endswith('/zip'):
+                    from urllib.error import HTTPError
+                    raise HTTPError(request.full_url, 410, 'expired', {}, None)
+                value = responses[path]
+                return io.BytesIO(value if isinstance(value, bytes) else json.dumps(value).encode())
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp, patch('urllib.request.urlopen', side_effect=response):
+                with self.assertRaisesRegex(release.ReleaseError, 'recovery-conflict'):
+                    pipeline.restore(pointer, 'owner/repo', 'main', Path(tmp))
+
+
+class CargoResolution(unittest.TestCase):
+    def test_unplanned_guard_accepts_both_source_lines(self):
+        from test_release import lock_fixture, graph_fixture
+        sha = 'b6245cc2c6f75d5493bd0d05673477414990c72f'
+        git_source = f'git+{pipeline.SETTINGS["core_url"]}?rev={sha}#{sha}'
+        cases = [
+            ('"2.0.12"', '2.0.12', release.CRATES_IO, 'registry'),
+            ('{version = "2.0.12"}', '2.0.13', release.CRATES_IO, 'registry'),
+            (f'{{git = "{pipeline.SETTINGS["core_url"]}", rev = "{sha}"}}', '2.0.5', git_source, 'candidate'),
+        ]
+        for declaration, version, source, kind in cases:
+            with self.subTest(declaration=declaration), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'Cargo.toml').write_text('[dependencies]\nminigraf = ' + declaration + '\n')
+                (root / 'Cargo.lock').write_text(lock_fixture(version, source))
+                graph = graph_fixture()
+                graph['packages'][0].update(version=version, source=source)
+                with patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, json.dumps(graph))):
+                    result = pipeline.check_source(root, 'x86_64-unknown-linux-gnu')
+                self.assertEqual(result, dict(version=version, source=source, kind=kind, features=['default'],
+                                              **({'git_sha': sha} if kind == 'candidate' else {'checksum': 'a' * 64})))
+
+    def test_unplanned_guard_rejects_wrong_sources_and_inexact_git(self):
+        from test_release import lock_fixture, graph_fixture
+        sha = 'b' * 40
+        url = pipeline.SETTINGS['core_url']
+        cases = [
+            ('"2.0.12"', f'git+{url}?rev={sha}#{sha}'),
+            ('{version = "2.0.12", path = "../core"}', None),
+            ('{version = "2.0.12", registry = "private"}', release.CRATES_IO),
+            (f'{{git = "{url}", rev = "{sha}"}}', f'git+{url}?rev={sha}#' + 'c' * 40),
+            (f'{{git = "{url}", branch = "v3"}}', f'git+{url}?branch=v3#{sha}'),
+            (f'{{git = "{url}", rev = "bbbbbbb"}}', f'git+{url}?rev=bbbbbbb#{sha}'),
+        ]
+        for declaration, source in cases:
+            with self.subTest(declaration=declaration), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'Cargo.toml').write_text('[dependencies]\nminigraf = ' + declaration + '\n')
+                lock = lock_fixture('2.0.12', source or release.CRATES_IO)
+                if source is None:
+                    lock = lock.replace(f'source = "{release.CRATES_IO}"\n', '')
+                (root / 'Cargo.lock').write_text(lock)
+                graph = graph_fixture()
+                graph['packages'][0].update(version='2.0.12', source=source)
+                with patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, json.dumps(graph))):
+                    with self.assertRaisesRegex(release.ReleaseError, 'minigraf'):
+                        pipeline.check_source(root, 'x86_64-unknown-linux-gnu')
+
+    def test_release_plan_still_requires_exact_registry_declaration(self):
+        from test_release import lock_fixture, graph_fixture
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'Cargo.toml').write_text('[dependencies]\nminigraf = "3.0.0-alpha"\n')
+            (root / 'Cargo.lock').write_text(lock_fixture())
+            for rehearsal in [False, True]:
+                with self.subTest(rehearsal=rehearsal):
+                    with patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, json.dumps(graph_fixture()))):
+                        with self.assertRaisesRegex(release.ReleaseError, 'exactly crates.io'):
+                            pipeline.check_source(root, 'x86_64-unknown-linux-gnu',
+                                                  {'semver': '3.0.0-alpha', 'candidate': '', 'rehearsal': rehearsal})
+
+    def test_graph_uses_locked_target_filtered_metadata(self):
+        from test_release import lock_fixture, graph_fixture
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'Cargo.toml').write_text('[dependencies]\nminigraf = "=3.0.0-alpha"\n')
+            (root / 'Cargo.lock').write_text(lock_fixture())
+            calls = []
+            def run(args, **kwargs):
+                calls.append(args)
+                return subprocess.CompletedProcess(args, 0, json.dumps(graph_fixture()))
+            with patch('subprocess.run', side_effect=run):
+                result = pipeline.check_source(root, 'x86_64-unknown-linux-gnu', {'semver': '3.0.0-alpha', 'candidate': ''})
+            self.assertEqual(calls, [['cargo', 'metadata', '--locked', '--format-version', '1',
+                                     '--filter-platform', 'x86_64-unknown-linux-gnu']])
+            self.assertEqual(result['features'], ['default'])
+
+    def test_registry_wait_requires_exact_unyanked_sparse_index_entry(self):
+        bodies = [b'{"vers":"3.0.0-alpha2","yanked":false}\n',
+                  b'{"vers":"3.0.0-alpha","yanked":true}\n',
+                  b'{"vers":"3.0.0-alpha","yanked":false}\n']
+        sleeps = []
+        with patch('urllib.request.urlopen', side_effect=lambda *a, **k: io.BytesIO(bodies.pop(0))), patch('time.sleep', side_effect=sleeps.append):
+            pipeline.wait_registry('3.0.0-alpha', attempts=3)
+        self.assertEqual(sleeps, [15, 15])
+        with patch('urllib.request.urlopen', return_value=io.BytesIO(b'{"vers":"3.0.0-alpha","yanked":true}\n')):
+            with self.assertRaisesRegex(release.ReleaseError, '3.0.0-alpha'):
+                pipeline.wait_registry('3.0.0-alpha', attempts=1)
+
+
+class Preparation(unittest.TestCase):
+    def test_registry_conversion_uses_manifest_pin_not_git_precise_revision(self):
+        from test_release import graph_fixture, lock_fixture
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            (source / 'Cargo.toml').write_text('[dependencies]\nminigraf = {git = "old", rev = "old"}\n')
+            (source / 'Cargo.lock').write_text(lock_fixture('2.0.5', 'git+old#old'))
+            (source / 'pyproject.toml').write_text('[project]\nversion = "1.0.0"\n')
+            (source / 'README.md').write_text('pip install minigraf\n')
+            calls = []
+            def run(args, **kwargs):
+                calls.append(args)
+                output = ''
+                if args[:2] == ['cargo', 'update']:
+                    self.assertEqual(args, ['cargo', 'update', '-p', 'minigraf'])
+                    (source / 'Cargo.lock').write_text(lock_fixture('2.0.12'))
+                elif args[:2] == ['cargo', 'metadata']:
+                    graph = graph_fixture()
+                    graph['packages'][0]['version'] = '2.0.12'
+                    output = json.dumps(graph)
+                elif args[:2] == ['rustc', '-vV']:
+                    output = 'host: x86_64-unknown-linux-gnu'
+                elif args[:2] == ['git', 'rev-parse']:
+                    output = 'c' * 40
+                return subprocess.CompletedProcess(args, 0, output)
+            plan = dict(release.version('v2.0.12'), candidate='', resume=False)
+            with patch('subprocess.run', side_effect=run), patch('urllib.request.urlopen',
+                    return_value=io.BytesIO(b'{"vers":"2.0.12","yanked":false}\n')):
+                result = pipeline.prepare(plan, source, source / 'prepared')
+            self.assertEqual(result['dependency'], dict(version='2.0.12', source=release.CRATES_IO,
+                             checksum='a' * 64, kind='registry', features=['default']))
+            self.assertEqual(release.dependency((source / 'Cargo.toml').read_text()), {'version': '=2.0.12'})
+
+    def test_candidate_prepare_keeps_features_and_emits_bundle_without_remote_writes(self):
+        from test_release import graph_fixture, lock_fixture
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, transport = root / 'source', root / 'prepared'
+            source.mkdir()
+            (source / 'Cargo.toml').write_text('[dependencies]\nminigraf = {git = "old", rev = "old"}\n')
+            (source / 'Cargo.lock').write_text('')
+            (source / 'pyproject.toml').write_text('[project]\nversion = "1.0.0"\n')
+            (source / 'README.md').write_text('pip install minigraf\n')
+            sha = 'd' * 40
+            core_source = f'git+{pipeline.SETTINGS["core_url"]}?rev={sha}#{sha}'
+            plan = dict(release.version('v3.0.0-alpha'), rehearsal=True, resume=False, candidate=sha,
+                        source_sha='a' * 40, source_branch='v3', write_target='v3')
+            calls = []
+            def run(args, **kwargs):
+                calls.append(args)
+                output, status = '', 0
+                if args[:2] == ['cargo', 'update']:
+                    (source / 'Cargo.lock').write_text(lock_fixture('2.0.5', core_source))
+                elif args[:2] == ['rustc', '-vV']:
+                    output = 'host: x86_64-unknown-linux-gnu'
+                elif args[:2] == ['cargo', 'metadata']:
+                    graph = graph_fixture()
+                    graph['packages'][0].update(source=core_source, version='2.0.5')
+                    output = json.dumps(graph)
+                elif args[:3] == ['git', 'diff', '--cached']:
+                    status = 1
+                elif args[:2] == ['git', 'rev-parse']:
+                    output = 'c' * 40
+                elif args[:3] == ['git', 'bundle', 'create']:
+                    Path(args[3]).write_bytes(b'bundle')
+                return subprocess.CompletedProcess(args, status, output)
+            with patch('subprocess.run', side_effect=run):
+                result = pipeline.prepare(plan, source, transport)
+            self.assertEqual(result['prepared_sha'], 'c' * 40)
+            self.assertEqual(result['dependency']['git_sha'], sha)
+            self.assertEqual((transport / 'source.bundle').read_bytes(), b'bundle')
+            self.assertEqual(json.loads((transport / 'plan.json').read_text()), result)
+            self.assertFalse(any(args[:2] == ['git', 'push'] for args in calls))
+            self.assertEqual(release.dependency((source / 'Cargo.toml').read_text()),
+                             {'git': pipeline.SETTINGS['core_url'], 'rev': sha})
+
+    def test_tag_conflict_or_non_containment_prevents_any_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = dict(release.version('v2.0.13'), rehearsal=False, resume=True, candidate='',
+                        prepared_sha='c' * 40, source_branch='v2.x')
+            calls = []
+            def run(args, **kwargs):
+                calls.append(args)
+                return subprocess.CompletedProcess(args, 1 if args[:2] == ['git', 'merge-base'] else 0, '')
+            with patch('subprocess.run', side_effect=run):
+                with self.assertRaisesRegex(release.ReleaseError, 'recovery-conflict'):
+                    pipeline.prepare(plan, root, root / 'prepared')
+            self.assertFalse(any(args[0] == 'cargo' or args[:2] in [['git', 'commit'], ['git', 'push']] for args in calls))
+
+    def test_rehearsal_cannot_enter_tag_or_publication_adapter(self):
+        for function in [pipeline.tag_release, pipeline.publication_files]:
+            with self.subTest(function=function.__name__), tempfile.TemporaryDirectory() as tmp:
+                with patch('subprocess.run', side_effect=AssertionError('external command')):
+                    with patch('urllib.request.urlopen', side_effect=AssertionError('network')):
+                        with self.assertRaisesRegex(release.ReleaseError, 'rehearsal'):
+                            function({'rehearsal': True}, Path(tmp))
+
+
+class Publication(unittest.TestCase):
+    def test_atomic_tag_and_branch_push_follows_saved_evidence(self):
+        plan = dict(release.version('v2.0.13'), rehearsal=False, resume=False,
+                    repository='owner/repo', source_sha='a' * 40, prepared_sha='c' * 40,
+                    source_branch='v2.x', write_target='v2.x', pointer={'artifact_id': 99})
+        calls = []
+        def run(args, **kwargs):
+            calls.append(args)
+            output = ('a' * 40 + '\trefs/heads/v2.x\n') if args[:2] == ['git', 'ls-remote'] else ''
+            return subprocess.CompletedProcess(args, 0, output)
+        from urllib.error import HTTPError
+        with tempfile.TemporaryDirectory() as tmp, patch('subprocess.run', side_effect=run):
+            with patch('urllib.request.urlopen', side_effect=HTTPError('url', 404, 'missing', {}, None)):
+                pipeline.tag_release(plan, Path(tmp))
+        pushes = [args for args in calls if args[:2] == ['git', 'push']]
+        self.assertEqual(pushes, [['git', 'push', '--atomic', 'origin',
+                                 'c' * 40 + ':refs/heads/v2.x', 'refs/tags/v2.0.13:refs/tags/v2.0.13']])
+        self.assertFalse(any('--force' in args for args in calls))
+
+    def test_advanced_source_branch_prevents_public_tag(self):
+        plan = dict(release.version('v2.0.13'), rehearsal=False, resume=False,
+                    repository='owner/repo', source_sha='a' * 40, prepared_sha='c' * 40,
+                    source_branch='v2.x', write_target='v2.x', pointer={'artifact_id': 99})
+        calls = []
+        def run(args, **kwargs):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, 'b' * 40 + '\trefs/heads/v2.x\n')
+        from urllib.error import HTTPError
+        with tempfile.TemporaryDirectory() as tmp, patch('subprocess.run', side_effect=run):
+            with patch('urllib.request.urlopen', side_effect=HTTPError('url', 404, 'missing', {}, None)):
+                with self.assertRaisesRegex(release.ReleaseError, 'v2.x'):
+                    pipeline.tag_release(plan, Path(tmp))
+        self.assertFalse(any(args[:2] == ['git', 'push'] for args in calls))
+
+    def test_publication_restores_originals_and_selects_only_missing_wheels(self):
+        pointer, responses = EvidenceRecovery().fixture()
+        identity = pointer['identity']
+        identity.update(pep440='3.0.0a0', semver='3.0.0-alpha', source_branch='main', write_target='main')
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, 'w') as out:
+            out.writestr('release.json', json.dumps(identity))
+            out.writestr('dist/one.whl', b'wheel')
+        digest = hashlib.sha256(archive.getvalue()).hexdigest()
+        pointer['artifact_digest'] = digest
+        responses['/repos/owner/repo/actions/artifacts/99']['digest'] = 'sha256:' + digest
+        responses['/repos/owner/repo/actions/artifacts/99/zip'] = archive.getvalue()
+        responses['/repos/owner/repo/git/ref/tags/v3.0.0-alpha'] = {'object': {'type': 'tag', 'sha': 'e' * 40}}
+        responses['/repos/owner/repo/git/tags/' + 'e' * 40] = {'object': {'type': 'commit', 'sha': 'c' * 40}, 'message': json.dumps(pointer)}
+        plan = dict(identity, default_branch='main')
+        for published in [False, True]:
+            def response(request, **kwargs):
+                if request.full_url.startswith('https://pypi.org'):
+                    value = {'urls': [{'filename': 'one.whl', 'digests': {'sha256': identity['artifacts']['one.whl']},
+                                       'yanked': False}]} if published else {'urls': []}
+                else:
+                    value = responses[request.full_url.removeprefix('https://api.github.com')]
+                return io.BytesIO(value if isinstance(value, bytes) else json.dumps(value).encode())
+            with self.subTest(published=published), tempfile.TemporaryDirectory() as tmp, patch('urllib.request.urlopen', side_effect=response):
+                result = pipeline.publication_files(plan, Path(tmp))
+                self.assertEqual(result, [] if published else ['one.whl'])
+                self.assertEqual(sorted(p.name for p in (Path(tmp) / 'upload').iterdir()), result)
+
+
+class ConsumerExecution(unittest.TestCase):
+    def test_pep440_and_source_contract_used_even_without_source_helpers(self):
+        for returncode in [0, 1]:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                source = root / 'old-source'
+                source.mkdir()
+                calls = []
+                def run(args, **kwargs):
+                    calls.append(args)
+                    if args[0] == 'git':
+                        return subprocess.CompletedProcess(args, 0, 'c' * 40)
+                    if returncode:
+                        raise subprocess.CalledProcessError(returncode, args)
+                    return subprocess.CompletedProcess(args, 0, '')
+                with patch('subprocess.run', side_effect=run):
+                    if returncode:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            pipeline.consumer(source, 'local', root / 'dist', '3.0.0a0', 'linux', root / 'receipt.json')
+                    else:
+                        pipeline.consumer(source, 'local', root / 'dist', '3.0.0a0', 'linux', root / 'receipt.json')
+                self.assertEqual(calls[1], ['bash', 'consumer-test/run.sh', 'local', str(root / 'dist'), '3.0.0a0'])
+                self.assertEqual(json.loads((root / 'receipt.json').read_text()),
+                                 {'leg': 'linux', 'result': 'failure' if returncode else 'success',
+                                  'prepared_sha': 'c' * 40, 'version': '3.0.0a0', 'mode': 'local', 'artifacts': {}})
+
+    def test_materialize_uses_bundle_sha_then_checks_lock_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, prepared = root / 'source', root / 'prepared'
+            source.mkdir()
+            prepared.mkdir()
+            (source / 'Cargo.lock').write_bytes(b'lock')
+            (prepared / 'source.bundle').write_bytes(b'bundle')
+            storage.write_json(prepared / 'plan.json', {'prepared_sha': 'c' * 40,
+                               'lock_digest': storage.sha256(source / 'Cargo.lock')})
+            calls = []
+            def run(args, **kwargs):
+                calls.append(args)
+                return subprocess.CompletedProcess(args, 0, 'c' * 40)
+            with patch('subprocess.run', side_effect=run):
+                pipeline.materialize(source, prepared)
+            self.assertEqual(calls[:2], [['git', 'fetch', str((prepared / 'source.bundle').resolve()), 'HEAD'],
+                                         ['git', 'checkout', '--detach', 'c' * 40]])
+            (source / 'Cargo.lock').write_bytes(b'changed')
+            with patch('subprocess.run', side_effect=run), self.assertRaisesRegex(release.ReleaseError, 'Cargo.lock'):
+                pipeline.materialize(source, prepared)
+
+
+if __name__ == '__main__':
+    unittest.main()

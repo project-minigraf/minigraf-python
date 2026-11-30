@@ -1,0 +1,10 @@
+{
+  "core_url": "https://github.com/project-minigraf/minigraf",
+  "package": "minigraf",
+  "platforms": [
+    "ubuntu-latest",
+    "ubuntu-24.04-arm",
+    "macos-15",
+    "windows-latest"
+  ]
+}

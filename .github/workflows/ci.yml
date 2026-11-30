@@ -2,23 +2,51 @@ name: Python CI
 
 on:
   push:
-    branches: [main, v3]
+    branches: [main, v2.x, v3]
   pull_request:
-    branches: [main, v3]
+    branches: [main, v2.x, v3]
   workflow_call:
     inputs:
       ref:
-        description: 'Git ref to test (release.yml passes the pinned release tag)'
+        description: Source commit (independent of the workflow commit)
         required: false
         type: string
         default: ''
       version:
-        description: 'Version stamped into the wheels, PEP 440 (release.yml passes the release version)'
+        description: Python distribution version (PEP 440)
         required: false
         type: string
         default: '0.0.0.dev0'
+      prepared-artifact:
+        description: Prepared source bundle and release plan
+        required: false
+        type: string
+        default: ''
+      artifact-suffix:
+        description: Preparation attempt, retained when only failed jobs are retried
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
+  release-fixtures:
+    name: Release helper fixtures
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m unittest discover -s .github/release -v
+      - run: python -m unittest discover -s .github -p test_python_release.py -v
+
   test:
     name: Python tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -26,48 +54,48 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, windows-latest]
-
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ inputs.ref }}
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
-      # The shim's own Rust tests (UDF adapters, handle locks), copied from
-      # minigraf-binding-template.
-      - name: Rust tests
-        run: cargo test
-
-      - name: Install maturin
-        run: pip install "maturin>=1.5"
-
-      - name: Create virtualenv
-        run: python -m venv .venv
-
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/python_release.py materialize
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify resolved source before building
+        run: python W/.github/python_release.py guard
       - name: Build and test
-        run: |
-          source .venv/bin/activate 2>/dev/null || source .venv/Scripts/activate
-          pip install pytest
-          bash build.sh test
         shell: bash
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate 2>/dev/null || source .venv/Scripts/activate
+          python -m pip install 'maturin>=1.5,<2' pytest
+          python W/.github/python_release.py test
 
-  # Builds the wheels as the release publishes them.
   package:
     name: Package
     uses: ./.github/workflows/package.yml
     with:
       ref: ${{ inputs.ref }}
       version: ${{ inputs.version || '0.0.0.dev0' }}
+      prepared-artifact: ${{ inputs.prepared-artifact || '' }}
+      artifact-suffix: ${{ inputs.artifact-suffix || '' }}
 
-  # Installs the built wheel into a new virtual environment, without PyPI, and
-  # runs the README quick start and the consumer contract.
   consumer:
     name: Consumer test (${{ matrix.os }})
     needs: package
@@ -79,18 +107,44 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/python_release.py materialize
       - uses: actions/download-artifact@v4
         with:
-          pattern: dist-wheel-*
+          github-token: ${{ github.token }}
+          pattern: dist-wheel-${{ inputs.artifact-suffix || github.run_attempt }}-*
           path: dist
           merge-multiple: true
-      - name: Run consumer test
-        shell: bash
-        run: bash consumer-test/run.sh local dist ${{ inputs.version || '0.0.0.dev0' }}
+      - name: Run source line's consumer contract
+        env:
+          VERSION: ${{ inputs.version || '0.0.0.dev0' }}
+          LEG: ${{ matrix.os }}
+        run: python W/.github/python_release.py consumer
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: consumer-${{ inputs.artifact-suffix || github.run_attempt }}-${{ matrix.os }}
+          path: receipts/*.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 90
 
   readme-sync:
     name: README quick start matches the consumer test
@@ -98,5 +152,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ inputs.ref }}
-      - run: python3 -I consumer-test/readme_sync.py README.md consumer-test/quickstart.py
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/python_release.py materialize
+      - working-directory: source
+        run: python -I consumer-test/readme_sync.py README.md consumer-test/quickstart.py
