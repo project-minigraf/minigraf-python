@@ -1,11 +1,5 @@
 name: Package
 
-# Builds the wheels exactly as the release publishes them, stamped with
-# `version` (PEP 440), and uploads each as dist-wheel-<os>. Linux wheels are
-# manylinux_2_34. (`--zig --compatibility manylinux2014` would lower the floor
-# to glibc 2.17, but maturin then builds a wheel with no Python bindings and no
-# error; see the glibc-floor issue.)
-
 on:
   workflow_call:
     inputs:
@@ -14,8 +8,29 @@ on:
         type: string
         default: ''
       version:
+        description: Python distribution version (PEP 440)
         required: true
         type: string
+      prepared-artifact:
+        required: false
+        type: string
+        default: ''
+      artifact-suffix:
+        description: Preparation attempt, retained when only failed jobs are retried
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  GIT_CONFIG_COUNT: '2'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+  GIT_CONFIG_KEY_1: core.eol
+  GIT_CONFIG_VALUE_1: lf
 
 jobs:
   wheel:
@@ -28,72 +43,58 @@ jobs:
           - os: ubuntu-latest
             build_args: --release --manylinux manylinux_2_34 --out dist
             rust_targets: ''
+            graph_targets: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
             build_args: --release --manylinux manylinux_2_34 --out dist
             rust_targets: ''
+            graph_targets: aarch64-unknown-linux-gnu
           - os: macos-15
             build_args: --release --target universal2-apple-darwin --out dist
             rust_targets: x86_64-apple-darwin
+            graph_targets: x86_64-apple-darwin aarch64-apple-darwin
           - os: windows-latest
             build_args: --release --out dist
             rust_targets: ''
+            graph_targets: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
         with:
-          targets: ${{ matrix.rust_targets }}
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+          ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
-      - name: Install maturin
-        run: pip install "maturin>=1.5"
-
-      - name: Stamp version into pyproject.toml
-        shell: bash
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/python_release.py materialize
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+      - name: Check resolved build graph and lockfile
+        env:
+          RUST_TARGETS: ${{ matrix.graph_targets }}
+          PROVENANCE_FILE: source/dist/provenance-${{ matrix.os }}.json
+        run: python W/.github/python_release.py guard
+      - run: python -m pip install 'maturin>=1.5,<2'
+      - name: Build and inspect the wheel
         env:
           VERSION: ${{ inputs.version }}
-        run: |
-          python3 -c "
-          import os, re, pathlib
-          p = pathlib.Path('pyproject.toml')
-          p.write_text(re.sub(r'^version = .*', 'version = \"%s\"' % os.environ['VERSION'], p.read_text(), flags=re.MULTILINE))
-          "
-          grep '^version' pyproject.toml
-
-      - name: Build wheel
-        shell: bash
-        run: bash build.sh build ${{ matrix.build_args }}
-
-      - name: Check the wheel
-        shell: bash
-        env:
-          VERSION: ${{ inputs.version }}
-        run: |
-          ls -l dist
-          WHEEL=$(ls dist/*.whl)
-          [ "$(echo "$WHEEL" | wc -l)" -eq 1 ] || { echo "::error::expected one wheel"; exit 1; }
-          case "$(basename "$WHEEL")" in
-            "minigraf-$VERSION-"*) ;;
-            *) echo "::error::$(basename "$WHEEL") is not version $VERSION"; exit 1 ;;
-          esac
-          # Both the generated bindings and the native library: maturin can
-          # build a wheel without the bindings and report success.
-          FILES=$(python3 -m zipfile -l "$WHEEL" | awk '{print $1}')
-          echo "$FILES"
-          grep -qx 'minigraf/minigraf_ffi/minigraf_ffi.py' <<<"$FILES" \
-            || { echo "::error::the wheel has no generated bindings (minigraf_ffi.py)"; exit 1; }
-          grep -qE '^minigraf/minigraf_ffi/(lib)?minigraf_ffi\.(so|dylib|dll)$' <<<"$FILES" \
-            || { echo "::error::the wheel has no native library"; exit 1; }
-
+          BUILD_ARGS: ${{ matrix.build_args }}
+        run: python W/.github/python_release.py wheel
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-wheel-${{ matrix.os }}
-          path: dist/*.whl
+          name: dist-wheel-${{ inputs.artifact-suffix || github.run_attempt }}-${{ matrix.os }}
+          path: source/dist/*
           if-no-files-found: error
+          retention-days: 90

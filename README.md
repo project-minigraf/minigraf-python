@@ -205,7 +205,7 @@ db.execute("(query [:find ?a (product ?a :over (:order-by ?a)) :where [?e :age ?
 A write transaction stages several `transact`, `retract` and `query` statements, with
 queries seeing what it staged, and then commits them as one transaction or rolls them
 back (minigraf#824). Available in the pinned, unreleased v3 core (commit
-`b6245cc2`), which also provides incoming references.
+`38b10383`), which also provides incoming references.
 
 ```python
 import json
@@ -362,10 +362,52 @@ maturin develop
 
 ## Cascade release
 
-This repo receives a `core-release` repository_dispatch from the minigraf monorepo
-cascade whenever a new version of the `minigraf` core crate is published. The release
-workflow pins the new version, commits, tags, builds wheels for all platforms, and
-publishes to PyPI.
+The core cascade sends `core-release` with a full tag such as `v3.0.0-alpha`.
+After the branch move, the default branch's release workflow selects `main` for
+3.x and `v2.x` for 2.x, and updates only the selected branch. Production runs from
+other workflow branches are rejected; a missing source branch has no fallback.
+
+Preparation converts the core dependency to the exact crates.io version and
+checks its lockfile source, checksum and resolved features. The selected source
+is tested with the default workflow's CI, packaging and consumer definitions.
+The tested wheels and release identity are saved before the branch and annotated
+tag are pushed. Python uses PEP 440 (`3.0.0a0`, `3.0.0b0`, `3.0.0rc1`); Git tags
+and the Cargo dependency retain the core spelling.
+
+Retry from the default branch with `gh workflow run release.yml -f version=<tag>`.
+An existing tag selects the original prepared commit, even if the branch has
+advanced. Its evidence pointer identifies an authenticated release run and the
+original tested artifacts. Matching PyPI wheels are left alone; only missing
+original wheels are uploaded. Conflicting bytes or unavailable evidence stop the
+release. Never delete or move a release tag to recover. Every successful retry
+runs the exact-version PyPI consumer test, including retries that upload nothing.
+Evidence is retained for 90 days; retain it through recovery. Older tags without
+this evidence cannot be resumed automatically.
+
+Before the branch move, a manual rehearsal can use the proposed workflow branch:
+
+```bash
+gh workflow run release.yml --ref <workflow-branch> \
+  -f version=v3.0.0-alpha -f rehearsal=true -f source_alias=v3 \
+  -f candidate=<full-core-sha>
+gh workflow run release.yml --ref <workflow-branch> \
+  -f version=v2.0.12 -f rehearsal=true -f source_alias=main
+```
+
+After the move, omit `source_alias`. A 3.x rehearsal uses the explicit candidate
+core SHA and records its actual crate version separately from the wheel label;
+a 2.x rehearsal resolves the published crate. Both use prepared Git bundles,
+without pushing temporary branches. Rehearsal has no tag, branch, registry,
+release or issue writes and records its routing, provenance, wheel digests and
+consumer results in the run summary and a retained artifact.
+
+Runs for the same tag are serialized. GitHub can cancel an older pending run
+when another is queued; it does not provide a durable release queue. Re-dispatch
+any canceled pending release that is still needed.
+
+The alpha retains the existing packaging limits: Linux requires glibc 2.34 or
+newer, no source distribution is published, and the macOS universal wheel does
+not imply runtime testing of both slices. Python's glibc/sdist work remains #9.
 
 ## License
 
