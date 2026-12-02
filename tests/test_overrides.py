@@ -111,7 +111,7 @@ def test_log_writer_takes_the_new_options(tmp_path):
     ],
 )
 def test_setter_derives_a_new_query(tmp_path, setter, n, query, fails):
-    # The setters are not gated: every override keyword is refused here.
+    # The setters work even when all overrides in query text are disabled.
     db = reach_db(tmp_path, allow_overrides=[])
     pq = db.prepare(query)
     before = rows(pq.execute())

@@ -13,8 +13,8 @@ maturin develop --release
 target/bench-venv/bin/python bench/nightly.py --test
 ```
 
-`--test` invokes each operation exactly once, checks fixed answers and reads
-no timer. Omit it only in GitHub Actions to collect median latency (nanoseconds)
+With `--test`, the script runs each operation once and checks the expected result
+without timing it. Omit it only in GitHub Actions to collect median latency (nanoseconds)
 in `binding-results.json`. Do not run timed cases on a developer laptop or
 on the occupied benchmark machine.
 
@@ -23,14 +23,15 @@ IDs use `binding/python/` and the six suffixes
 `set_roundtrip/2`, `predicate/1k`, `aggregate/1k`.
 
 Fixtures contain 1,000 deterministic integer facts and one two-element set.
-Setup, prepare, registration and correctness checks are outside measurement;
-foreign result decoding and cursor close are included. Set binding containers
-are created per call. Callbacks are implemented in this host language.
+Timing excludes setup, query preparation, function registration, and result checks.
+It includes decoding results and closing cursors. Each call that takes a set creates
+a new one. The callbacks run in Python.
 
-Routing, build provenance, dedicated Bencher testbeds, provisional 5–15 minute
-allowance plus setup per job, and manual coverage dispositions are documented
-in [the core binding benchmark guide](https://github.com/project-minigraf/minigraf/blob/v3/docs/BINDING_BENCHMARKS.md).
-The core `bindings` matrix builds this shim against the measured core SHA
-using a temporary Cargo patch; this repository's production dependency pin is
-unchanged. Land this PR before the core workflow PRs. Phase B performs the
-serial workflow dispatch and upload/history validation.
+The [core binding benchmark guide](https://github.com/project-minigraf/minigraf/blob/main/docs/BINDING_BENCHMARKS.md) lists which jobs run where, how each build records and verifies
+its source commit, the dedicated Bencher testbeds, and cases that are tested
+only by hand. Each job allows a provisional 5–15 minutes plus setup. The
+core `bindings` matrix uses a temporary Cargo patch to build this binding against
+the core commit it measures, without changing the dependency in this repository.
+In the original rollout, the Python binding PR needed to land before the core
+workflow PRs. Phase B called for dispatching the core jobs one at a time, then
+checking the uploaded measurements and their benchmark history.
