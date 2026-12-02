@@ -1,7 +1,6 @@
 # minigraf (Python)
 
-Python binding for [Minigraf](https://github.com/project-minigraf/minigraf) — zero-config,
-single-file, embedded bi-temporal graph database with Datalog queries.
+Python binding for [Minigraf](https://github.com/project-minigraf/minigraf), an embedded graph database. Open a local database file without a separate server or config file. Use bi-temporal Datalog queries to ask when a fact applied and when the database recorded it.
 
 ## Installation
 
@@ -50,9 +49,9 @@ db = minigraf.MiniGrafDb.open_with_options("app.graph", minigraf.OpenOptions(max
 
 `query_memory_limit` is the most bytes one query may hold, counted per entry by the
 operators that keep state (join build sides, negation and `or` tables, distinct sets,
-aggregate groups, window rows, rule-derived facts). A query that would hold more raises
-`MiniGrafError` with QRY-012 and frees what it held. The default, and `2**63 - 1`, is no
-limit. Rows a cursor returns are not counted, so read a large answer with `db.query()`.
+aggregate groups, window rows, rule-derived facts). If a query exceeds the limit, it raises
+`MiniGrafError` with QRY-012 and releases its query memory. There is no limit by default;
+`2**63 - 1` also disables it. Rows a cursor returns do not count against the limit. Use `db.query()` to open a cursor for a large result.
 
 `wal_checkpoint_threshold=minigraf.WAL_CHECKPOINT_NEVER` turns off automatic checkpoints
 and the checkpoint when the handle closes, for applications that call `checkpoint()` on
@@ -132,8 +131,8 @@ come back as JSON arrays from `execute()` and as `Value.SET([...])` in fact reco
 
 `with_max_derived_facts(n)`, `with_query_memory_limit(bytes)` and `with_max_iterations(n)`
 each return a new prepared query with that limit; the one they are called on is
-unchanged. They are application code, so `allow_overrides` does not apply to them, and an
-allowed keyword in the query text still overrides them. `2**63 - 1` means no limit and a
+unchanged. `allow_overrides` only restricts keywords in the query text, not calls
+to these methods. A permitted override in the query still takes precedence. `2**63 - 1` means no limit and a
 negative value raises `[API-017]`. A derived query keeps its database open, as any
 prepared query does.
 
@@ -197,14 +196,13 @@ db.execute("(query [:find ?a (product ?a :over (:order-by ?a)) :where [?e :age ?
   One accumulator is used by one query on one thread at a time.
 - **Cost.** Each call crosses the FFI once: one Python call per value.
 - **Re-entry.** A callback may query the same database, open a cursor or register another
-  function. Inside a write transaction, the calls the core refuses there still return
-  `INT-001`.
+  function. Within a write transaction, the restrictions below still apply.
+  Calls that violate them return `INT-001`.
 
 ## Write transactions
 
-A write transaction stages several `transact`, `retract` and `query` statements, with
-queries seeing what it staged, and then commits them as one transaction or rolls them
-back (minigraf#824). Available in the pinned, unreleased v3 core (commit
+Stage changes with `transact` or `retract`. Queries in the same transaction
+see these changes. Commit to apply them together or roll back to discard them (minigraf#824). Available in the pinned, unreleased v3 core (commit
 `38b10383`), which also provides incoming references.
 
 ```python
@@ -224,10 +222,10 @@ with db.begin_write() as tx:
         tx.commit()
 ```
 
-- `db.begin_write(synchronous=None, chunk_facts=None)`: an option left `None` is the
-  database's. `synchronous` (`SyncMode.FULL` / `NORMAL`) is this commit's WAL sync;
-  `chunk_facts` the facts staged before a file database writes the transaction in
-  chunks (a negative count is API-017). Read-only databases raise API-014.
+- `db.begin_write(synchronous=None, chunk_facts=None)`: an option set to `None` uses the
+  database setting. `synchronous` (`SyncMode.FULL` or `SyncMode.NORMAL`) sets the WAL
+  sync mode for this transaction. `chunk_facts` sets how many facts a file-backed
+  transaction stages before writing in chunks (a negative count is API-017). Read-only databases raise API-014.
 - `tx.execute(datalog)` returns what `db.execute` returns; a staged write returns
   `{"ok": true}`. A statement that fails stages nothing and leaves the transaction open.
   There are no cursors or prepared queries inside a transaction.
@@ -239,11 +237,12 @@ with db.begin_write() as tx:
   `commit()`, `rollback()` or a `with` block.
 - An open transaction holds the database's write lock. On the thread that began it,
   database calls (`execute`, `query`, `prepare`, `fact_log`, `checkpoint`, another
-  `begin_write`, prepared queries) raise INT-001; so do user functions it runs. A user function that
-  calls the transaction it runs in (`execute`, `incoming_refs`, `commit`, `rollback`) gets INT-001 too. On other
-  threads, writes and `begin_write` wait until it ends, and queries read the committed
-  state. Use a transaction on the thread that began it: a thread that uses one it did
-  not begin and then writes through `db` waits on that transaction.
+  `begin_write`, prepared queries) raise INT-001, including when called from a user
+  function. A user function also gets INT-001 if it calls `execute`, `incoming_refs`,
+  `commit`, or `rollback` on its own transaction. Other threads wait to write or
+  begin a transaction; their queries see only committed data. Use the transaction on
+  the thread that opened it. A different thread that uses it and then writes through
+  `db` will wait for that transaction to end.
 - Rules registered inside a transaction stay registered after a rollback.
 - The transaction keeps its database open until it is freed.
 
@@ -268,15 +267,14 @@ with db.begin_write() as tx:
         # Retry with larger budgets or abandon the delete.
 ```
 
-The lookup reads the current write view, including earlier staged statements, and
-stages nothing. A complete result contains `IncomingRef` records with canonical
+The lookup sees committed data and changes already staged in this transaction. It
+does not stage any changes. A complete result contains `IncomingRef` records with canonical
 lowercase UUID `source` strings and `attribute` strings; order is unspecified.
 Complete-empty is distinct from exhaustion, which has **no partial link list**.
-Require complete before deleting: run discovery before staging deletes, and retry
-with larger budgets or abandon on exhausted. **Exhaustion does not undo earlier
+Run the lookup before staging deletes. Proceed only if it returns `IncomingRefs.COMPLETE`. If it returns `IncomingRefs.EXHAUSTED`, retry with higher budgets or skip the deletes. **Exhaustion does not undo earlier
 staged writes**; an explicit commit still commits them.
 
-- Both budgets are mandatory exact caps, with no unlimited sentinel. The accepted
+- Both budgets are required and each sets an exact cap. No value disables a cap. The accepted
   range is `0..=min(i64::MAX, usize::MAX)`: `2^63-1` on 64-bit targets and `2^32-1`
   on 32-bit targets (including Android's 32-bit ABIs). Zero is a real limit;
   `0, 0` completes empty only when no record needs inspection. Large budgets do
@@ -303,7 +301,8 @@ raise `TypeError`.
 
 `db.fact_log(filter)` streams every fact version (assertions and retractions, with
 `tx_count`, `tx_id` and valid-time bounds) as `FactRecord`s. `LogWriter` builds a new
-file from records, keeping those bounds: the load step of an offline migration.
+file from those records and keeps their valid-time bounds. Use
+it to load the data during an offline migration.
 
 ```python
 from minigraf import FactFilter, LogWriter, OpenOptions
@@ -338,9 +337,9 @@ Every error is a `MiniGrafError` whose `msg` starts with its code, such as
 
 ## Benchmarks
 
-`bench/envelope.py` measures the FFI round trip for minigraf's performance envelope
-(minigraf#394): it runs the core harness's query shapes through `db.query(...)` and
-`next_batch(1000)` and prints wall-time p50/p99 and peak RSS next to the Rust numbers.
+`bench/envelope.py` runs the core benchmark queries (minigraf#394) through
+Python's `db.query(...)` and `next_batch(1000)`. It reports median and p99 wall
+time and peak RSS alongside the Rust results.
 Results are published in minigraf's `docs/BENCHMARKS.md`.
 
 ```bash
@@ -368,19 +367,19 @@ After the branch move, the default branch's release workflow selects `main` for
 other workflow branches are rejected; a missing source branch has no fallback.
 
 Preparation converts the core dependency to the exact crates.io version and
-checks its lockfile source, checksum and resolved features. The selected source
-is tested with the default workflow's CI, packaging and consumer definitions.
+checks its lockfile source, checksum and resolved features. The default branch's workflow tests and packages the prepared source from the selected branch and
+runs the consumer tests.
 The tested wheels and release identity are saved before the branch and annotated
 tag are pushed. Python uses PEP 440 (`3.0.0a0`, `3.0.0b0`, `3.0.0rc1`); Git tags
 and the Cargo dependency retain the core spelling.
 
 Retry from the default branch with `gh workflow run release.yml -f version=<tag>`.
 An existing tag selects the original prepared commit, even if the branch has
-advanced. Its evidence pointer identifies an authenticated release run and the
-original tested artifacts. Matching PyPI wheels are left alone; only missing
-original wheels are uploaded. Conflicting bytes or unavailable evidence stop the
-release. Never delete or move a release tag to recover. Every successful retry
-runs the exact-version PyPI consumer test, including retries that upload nothing.
+advanced. The evidence linked from the tag identifies the authenticated release run and its tested wheels. A retry verifies that
+evidence, leaves matching PyPI wheels in place, and uploads only missing original
+wheels. It stops if a published wheel differs or the evidence is unavailable.
+Never delete or move a release tag to recover. A successful retry installs and
+tests the exact version from PyPI, even if it did not upload anything.
 Evidence is retained for 90 days; retain it through recovery. Older tags without
 this evidence cannot be resumed automatically.
 
@@ -397,17 +396,17 @@ gh workflow run release.yml --ref <workflow-branch> \
 After the move, omit `source_alias`. A 3.x rehearsal uses the explicit candidate
 core SHA and records its actual crate version separately from the wheel label;
 a 2.x rehearsal resolves the published crate. Both use prepared Git bundles,
-without pushing temporary branches. Rehearsal has no tag, branch, registry,
-release or issue writes and records its routing, provenance, wheel digests and
-consumer results in the run summary and a retained artifact.
+without pushing temporary branches. Rehearsals do not change tags, branches,
+registry entries, releases, or issues. The run summary and a retained artifact
+record the selected branch and core dependency, wheel hashes, and consumer test
+results.
 
 Runs for the same tag are serialized. GitHub can cancel an older pending run
 when another is queued; it does not provide a durable release queue. Re-dispatch
 any canceled pending release that is still needed.
 
 The alpha retains the existing packaging limits: Linux requires glibc 2.34 or
-newer, no source distribution is published, and the macOS universal wheel does
-not imply runtime testing of both slices. Python's glibc/sdist work remains #9.
+newer, no source distribution is published, and the macOS universal wheel contains both architectures. This does not mean the wheel was tested on both at runtime. Python's glibc/sdist work remains #9.
 
 ## License
 
