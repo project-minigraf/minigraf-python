@@ -1,7 +1,6 @@
 # minigraf (Python)
 
-Python binding for [Minigraf](https://github.com/project-minigraf/minigraf) — zero-config,
-single-file, embedded bi-temporal graph database with Datalog queries.
+Python binding for [Minigraf](https://github.com/project-minigraf/minigraf), an embedded graph database. Open a local database file without a separate server or config file. Use bi-temporal Datalog queries to ask when a fact applied and when the database recorded it.
 
 ## Installation
 
@@ -41,10 +40,10 @@ maturin develop
 
 ## Cascade release
 
-This repo receives a `core-release` repository_dispatch from the minigraf monorepo
-cascade whenever a new version of the `minigraf` core crate is published. The release
-workflow pins the new version, commits, tags, builds wheels for all platforms, and
-publishes to PyPI.
+The core release cascade sends a `core-release` event. The Python release
+workflow on `main` selects `v2.x` for 2.x releases. It pins the matching
+core version, commits and tags the source, and publishes the tested wheels to
+PyPI. See the [release workflow notes on main](https://github.com/project-minigraf/minigraf-python/blob/main/README.md#cascade-release) for retries and rehearsals.
 
 ## License
 
