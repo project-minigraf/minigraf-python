@@ -1,4 +1,4 @@
-"""FFI round trip for the performance envelope (minigraf#394).
+"""Wall time and peak memory for core benchmark queries run through Python (minigraf#394).
 
 Runs the query shapes of the core harness (`examples/perf_envelope.rs` in
 minigraf) through this binding: `db.query(...)` drained with `next_batch(1000)`,
