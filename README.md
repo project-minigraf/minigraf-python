@@ -5,7 +5,7 @@ Python binding for [Minigraf](https://github.com/project-minigraf/minigraf), an 
 ## Installation
 
 ```bash
-pip install minigraf
+pip install minigraf==3.0.0a0
 ```
 
 Supports Python 3.9+ on Linux (x86_64, aarch64), macOS (universal2), and Windows (x86_64).
