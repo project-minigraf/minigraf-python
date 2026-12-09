@@ -405,8 +405,11 @@ Runs for the same tag are serialized. GitHub can cancel an older pending run
 when another is queued; it does not provide a durable release queue. Re-dispatch
 any canceled pending release that is still needed.
 
-The alpha retains the existing packaging limits: Linux requires glibc 2.34 or
-newer, no source distribution is published, and the macOS universal wheel contains both architectures. This does not mean the wheel was tested on both at runtime. Python's glibc/sdist work remains #9.
+The packaging workflow builds manylinux2014 wheels for x86-64 and ARM64 and
+runs the installed-wheel consumer test on glibc 2.17 for each architecture.
+Previously published wheels tagged `manylinux_2_34` require glibc 2.34 or
+newer. PyPI releases contain wheels only. The macOS universal wheel includes
+both architectures and runs the consumer test on the macOS CI runner.
 
 ## License
 
