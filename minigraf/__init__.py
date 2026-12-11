@@ -211,6 +211,7 @@ MiniGrafPreparedQuery.query = _query
 
 _begin_write_with = MiniGrafDb.begin_write_with
 _incoming_refs = MiniGrafWriteTransaction.incoming_refs
+_tx_execute_with = MiniGrafWriteTransaction.execute_with
 
 
 def _begin_write(self, *, synchronous=None, chunk_facts=None):
@@ -230,6 +231,24 @@ def _begin_write(self, *, synchronous=None, chunk_facts=None):
     return _begin_write_with(
         self, TxOptions(synchronous=synchronous, chunk_facts=chunk_facts)
     )
+
+
+def _execute_with(self, datalog, bindings=None, /, **kwargs):
+    """Run a query or bounded update with plain or typed slot values.
+    Keyword arguments override the mapping; returns the statement's JSON.
+    """
+    try:
+        converted = _bindings(bindings, kwargs)
+    except (MiniGrafError, TypeError) as conversion_error:
+        # A rejected bind checks Rust's lifecycle without executing a statement.
+        try:
+            _tx_execute_with(self, datalog, {"invalid": MiniGrafBindValue.TX_COUNT(-1)})
+        except MiniGrafError.Api as error:
+            if "[API-017]" in str(error):
+                raise conversion_error from None
+            raise
+        raise
+    return _tx_execute_with(self, datalog, converted)
 
 
 def _incoming_budget(value):
@@ -257,6 +276,7 @@ def _tx_exit(self, *exc):
 
 MiniGrafDb.begin_write = _begin_write
 MiniGrafWriteTransaction.incoming_refs = _tx_incoming_refs
+MiniGrafWriteTransaction.execute_with = _execute_with
 
 
 def _close_on_exit(self, *exc):
