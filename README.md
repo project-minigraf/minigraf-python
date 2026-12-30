@@ -203,7 +203,7 @@ db.execute("(query [:find ?a (product ?a :over (:order-by ?a)) :where [?e :age ?
 
 Stage changes with `transact` or `retract`. Queries in the same transaction
 see these changes. Commit to apply them together or roll back to discard them (minigraf#824).
-First in the release built on core v3.0.0, which also provides incoming references.
+First in `3.0.0-alpha`, which also provides incoming references.
 
 ```python
 import json
