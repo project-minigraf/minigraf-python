@@ -202,8 +202,8 @@ db.execute("(query [:find ?a (product ?a :over (:order-by ?a)) :where [?e :age ?
 ## Write transactions
 
 Stage changes with `transact` or `retract`. Queries in the same transaction
-see these changes. Commit to apply them together or roll back to discard them (minigraf#824). Available in the pinned, unreleased v3 core (commit
-`38b10383`), which also provides incoming references.
+see these changes. Commit to apply them together or roll back to discard them (minigraf#824).
+First in `3.0.0-alpha`, which also provides incoming references.
 
 ```python
 import json
@@ -229,9 +229,11 @@ with db.begin_write() as tx:
 - `tx.execute(datalog)` returns what `db.execute` returns; a staged write returns
   `{"ok": true}`. A statement that fails stages nothing and leaves the transaction open.
   There are no cursors or prepared queries inside a transaction.
-- `tx.commit()` applies everything as one transaction; a commit that fails rolls back.
-  `tx.rollback()` discards it. Either way the transaction is finished: `execute`, `incoming_refs` and
-  `commit` then raise API-018, and `rollback` does nothing.
+- `tx.commit()` applies everything as one transaction. An error does not mean that the
+  changes were rolled back: checkpointing and WAL cleanup can fail after the changes are
+  applied. `tx.rollback()` discards them. After either, the transaction is finished:
+  `execute`, `execute_with`, `incoming_refs`, `commit` and `commit_with_version` raise
+  API-018, and `rollback` does nothing.
 - Commit is always explicit: leaving the `with` block, or the transaction being garbage
   collected, rolls back. Python may collect it late, so end every transaction with
   `commit()`, `rollback()` or a `with` block.
@@ -239,12 +241,37 @@ with db.begin_write() as tx:
   database calls (`execute`, `query`, `prepare`, `fact_log`, `checkpoint`, another
   `begin_write`, prepared queries) raise INT-001, including when called from a user
   function. A user function also gets INT-001 if it calls `execute`, `incoming_refs`,
-  `commit`, or `rollback` on its own transaction. Other threads wait to write or
+  `commit`, `commit_with_version`, or `rollback` on its own transaction. Other threads wait to write or
   begin a transaction; their queries see only committed data. Use the transaction on
   the thread that opened it. A different thread that uses it and then writes through
   `db` will wait for that transaction to end.
 - Rules registered inside a transaction stay registered after a rollback.
 - The transaction keeps its database open until it is freed.
+
+### Read and commit versions
+
+To tell whether a read included a write, compare two transaction numbers from the same
+open database (minigraf#1031, first in the next 3.0.0-line release):
+
+```python
+with db.begin_write() as tx:
+    tx.execute("(transact [[:alice :balance 90]])")
+    version = tx.commit_with_version()  # an int, or None if there was nothing to record
+
+with db.query("(query [:find ?b :where [:alice :balance ?b]])") as cursor:
+    rows = list(cursor)
+    if version is not None and cursor.snapshot_version() >= version:
+        ...  # The history this query reads includes the commit, even if a filter hides its facts.
+```
+
+- `cursor.snapshot_version()` returns the newest transaction number recorded in the
+  history the cursor reads, or 0 for an empty history. It also works after the last row,
+  but not after `close()` or the end of the `with` block (API-018).
+- A failed lookup can be retried while rows remain. If the lookup made at the end of the
+  rows fails, `snapshot_version()` raises that error from then on; the rows are not affected.
+- An error from `commit_with_version()` gives no number, even if reads already show the facts.
+- Do not compare numbers across a reopen, between files or after the 64-bit counter runs
+  out, or take one as proof of durability. See [comparison limits](https://github.com/project-minigraf/minigraf/blob/main/docs/DURABILITY.md#read-and-commit-versions).
 
 ### Incoming references (v3)
 

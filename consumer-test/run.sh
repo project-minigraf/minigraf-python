@@ -59,9 +59,10 @@ GOT=$("$PY" -c "import importlib.metadata as m; print(m.version('minigraf'))")
 [ "$GOT" = "$VERSION" ] || { echo "::error::installed minigraf is $GOT, not $VERSION"; exit 1; }
 echo "installed minigraf $GOT"
 
-cp "$HERE/quickstart.py" "$HERE/contract.py" "$HERE/updates.py" .
+cp "$HERE/quickstart.py" "$HERE/contract.py" "$HERE/updates.py" "$HERE/versions.py" .
 "$PY" -I quickstart.py
 mkdir db
 "$PY" -I contract.py db
 
 "$PY" -I updates.py db
+"$PY" -I versions.py db
